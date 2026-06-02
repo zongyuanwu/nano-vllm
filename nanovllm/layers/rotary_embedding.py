@@ -25,7 +25,8 @@ class RotaryEmbedding(nn.Module):
     ) -> None:
         super().__init__()
         self.head_size = head_size
-        assert rotary_dim == head_size
+        self.rotary_dim = rotary_dim
+        assert rotary_dim <= head_size
         inv_freq = 1.0 / (base**(torch.arange(0, rotary_dim, 2, dtype=torch.float) / rotary_dim))
         t = torch.arange(max_position_embeddings, dtype=torch.float)
         freqs = torch.einsum("i,j -> ij", t, inv_freq)
@@ -43,8 +44,14 @@ class RotaryEmbedding(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         cos_sin = self.cos_sin_cache[positions]
         cos, sin = cos_sin.chunk(2, dim=-1)
-        query = apply_rotary_emb(query, cos, sin)
-        key = apply_rotary_emb(key, cos, sin)
+        if self.rotary_dim < self.head_size:    # partial rotary: rotate a prefix, pass the rest through
+            q_rot = apply_rotary_emb(query[..., :self.rotary_dim], cos, sin)
+            k_rot = apply_rotary_emb(key[..., :self.rotary_dim], cos, sin)
+            query = torch.cat((q_rot, query[..., self.rotary_dim:]), dim=-1)
+            key = torch.cat((k_rot, key[..., self.rotary_dim:]), dim=-1)
+        else:
+            query = apply_rotary_emb(query, cos, sin)
+            key = apply_rotary_emb(key, cos, sin)
         return query, key
 
 

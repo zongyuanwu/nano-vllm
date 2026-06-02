@@ -6,7 +6,7 @@ from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
-from nanovllm.models.qwen3 import Qwen3ForCausalLM
+from nanovllm.models import get_model_cls
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
@@ -28,7 +28,7 @@ class ModelRunner:
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
-        self.model = Qwen3ForCausalLM(hf_config)
+        self.model = get_model_cls(config.architecture)(hf_config)
         load_model(self.model, config.model)
         self.sampler = Sampler()
         self.warmup_model()
@@ -100,19 +100,35 @@ class ModelRunner:
         self.run(seqs, True)
         torch.cuda.empty_cache()
 
+    def allocate_gdn_state(self):
+        # Fixed-size per-sequence recurrent + conv state for Gated DeltaNet layers.
+        gdn = [m for m in self.model.modules() if hasattr(m, "conv_cache") and hasattr(m, "recurrent_cache")]
+        if not gdn:
+            return
+        n, max_seqs = len(gdn), self.config.max_num_seqs
+        m0 = gdn[0]
+        self.conv_state = torch.zeros(n, max_seqs, m0.conv_dim, m0.conv_kernel_size - 1, dtype=self.config.hf_config.dtype)
+        self.recurrent_state = torch.zeros(n, max_seqs, m0.num_v_heads, m0.head_k_dim, m0.head_v_dim, dtype=torch.float32)
+        for i, module in enumerate(gdn):
+            module.conv_cache = self.conv_state[i]
+            module.recurrent_cache = self.recurrent_state[i]
+
     def allocate_kv_cache(self):
         config = self.config
         hf_config = config.hf_config
+        self.allocate_gdn_state()    # fixed pools first so the KV budget sees them
         free, total = torch.cuda.mem_get_info()
         used = total - free
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
+        layer_types = getattr(hf_config, "layer_types", None)
+        num_kv_layers = sum(t == "full_attention" for t in layer_types) if layer_types else hf_config.num_hidden_layers
+        block_bytes = 2 * num_kv_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        self.kv_cache = torch.empty(2, num_kv_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
@@ -166,7 +182,8 @@ class ModelRunner:
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+        state_slots, state_is_new = self.prepare_gdn_state(seqs, True)
+        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables, state_slots, state_is_new)
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):
@@ -184,8 +201,20 @@ class ModelRunner:
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
-        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
+        state_slots, _ = self.prepare_gdn_state(seqs, False)
+        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables, state_slots=state_slots)
         return input_ids, positions
+
+    def prepare_gdn_state(self, seqs: list[Sequence], prefill: bool):
+        slots = [seq.state_slot for seq in seqs]
+        if any(s is None for s in slots):    # warmup / non-hybrid models
+            return None, None
+        state_slots = torch.tensor(slots, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        if not prefill:
+            return state_slots, None
+        is_new = [seq.num_cached_tokens == 0 for seq in seqs]
+        state_is_new = torch.tensor(is_new, dtype=torch.bool, pin_memory=True).cuda(non_blocking=True)
+        return state_slots, state_is_new
 
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = [seq.temperature for seq in seqs]
